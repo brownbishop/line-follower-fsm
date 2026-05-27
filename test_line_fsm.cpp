@@ -28,7 +28,7 @@ static int tests_failed = 0;
 
 static int last_left = 0;
 static int last_right = 0;
-static void mock_read(int sv[FSM_SENSORS]) { (void)sv; }
+static void mock_read(int sv[8]) { (void)sv; }
 static void mock_left(int s) { last_left = s; }
 static void mock_right(int s) { last_right = s; }
 
@@ -479,10 +479,21 @@ static void test_history_records_errors() {
     TestFSM f = make_fsm();
     set_sensors(f, (int[]){0, 0, 1, 1, 0, 0, 0, 0});
     TEST(history_records_errors);
-    f.update(); // pushes 0, err becomes -1000
-    f.update(); // pushes -1000, err stays -1000
-    if (f.errors_size == 2 && fabsf(f.errors[0]) < 0.01f && fabsf(f.errors[1] - (-1000.0f)) < 0.1f) PASS();
-    else FAIL("expected [0.0, -1000.0]");
+    f.update(); // computes and pushes -1000
+    f.update(); // computes and pushes -1000 again
+    if (f.errors_size == 2 && fabsf(f.errors[0] - (-1000.0f)) < 0.1f && fabsf(f.errors[1] - (-1000.0f)) < 0.1f) PASS();
+    else FAIL("expected [-1000.0, -1000.0]");
+}
+
+static void test_history_skips_errors_for_no_line() {
+    TestFSM f = make_fsm();
+    TEST(history_skips_errors_for_no_line);
+    set_sensors(f, (int[]){0, 0, 1, 1, 0, 0, 0, 0});
+    f.update();
+    set_sensors(f, (int[]){0, 0, 0, 0, 0, 0, 0, 0});
+    f.update();
+    if (f.errors_size == 1 && fabsf(f.errors[0] - (-1000.0f)) < 0.1f) PASS();
+    else FAIL("expected only the valid-state error");
 }
 
 static void test_history_rollover() {
@@ -592,6 +603,7 @@ int main() {
     printf("\n=== History Tests ===\n");
     test_history_records_states();
     test_history_records_errors();
+    test_history_skips_errors_for_no_line();
     test_history_rollover();
 
     printf("\n=== NO_LINE Edge-case Tests ===\n");

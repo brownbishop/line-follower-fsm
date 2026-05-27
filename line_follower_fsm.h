@@ -1,8 +1,5 @@
 #ifndef LINE_FSM_H
 #define LINE_FSM_H
-#ifndef FSM_SENSORS
-#define FSM_SENSORS 8
-#endif
 
 #ifndef HISTORY_LEN
 #define HISTORY_LEN 10
@@ -20,10 +17,10 @@ enum class State {
   TOO_WIDE,
 };
 
-template <int N, int LINE_MAX_WIDTH> struct FSM {
+template <int N, int MAX_LINE_WIDTH> struct FSM {
   int sensor_values[N];
-  int HIGH = 1;
-  int LOW = 0;
+  int SENS_ON = 1;
+  int SENS_OFF = 0;
 
   float kp;
   float kd;
@@ -40,12 +37,12 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
   State states[HISTORY_LEN];
   int states_len;
 
-  void (*read_sensors)(int sensor_values[FSM_SENSORS]);
+  void (*read_sensors)(int sensor_values[N]);
   void (*left_motor_pwm)(int speed);
   void (*right_motor_pwm)(int speed);
 
   FSM(float kp, float kd, float base_velocity,
-      void (*read_sensors)(int[FSM_SENSORS]), void (*left_motor_pwm)(int),
+      void (*read_sensors)(int[N]), void (*left_motor_pwm)(int),
       void (*right_motor_pwm)(int)) {
 
     this->kp = kp;
@@ -77,7 +74,8 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
   }
 
   float compute_pid() {
-    float derivative = err - errors[errors_size - 1];
+    float previous_err = errors_size > 0 ? errors[errors_size - 1] : 0.0f;
+    float derivative = err - previous_err;
     return kp * err + kd * derivative;
   }
 
@@ -88,7 +86,7 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
     int seg_end = -1;
 
     for (int i = 0; i < N; i++) {
-      if (sensor_values[i] == HIGH) {
+      if (sensor_values[i] == SENS_ON) {
         line_pixels++;
 
         if (seg_start == -1) {
@@ -98,7 +96,7 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
         }
       }
 
-      if (seg_start != -1 && sensor_values[i] == LOW) {
+      if (seg_start != -1 && sensor_values[i] == SENS_OFF) {
         seg_start = -1;
         seg_end = -1;
         line_count++;
@@ -118,10 +116,10 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
     if (line_count > 1)
       return State::TWO_LINES;
 
-    if (line_pixels > LINE_MAX_WIDTH) {
-      if (sensor_values[0] == HIGH)
+    if (line_pixels > MAX_LINE_WIDTH) {
+      if (sensor_values[0] == SENS_ON)
         return State::WIDE_L;
-      if (sensor_values[N - 1] == HIGH)
+      if (sensor_values[N - 1] == SENS_ON)
         return State::WIDE_R;
       return State::TOO_WIDE;
     }
@@ -131,13 +129,17 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
 
   void update() {
     read_sensors(sensor_values);
-    push_to_vec<float>(errors, errors_size, err);
     push_to_vec<State>(states, states_len, state);
-    err = compute_error();
     state = match_line();
 
     switch (state) {
-
+    case State::INIT: {
+      left_velocity = 0;
+      right_velocity = 0;
+      left_motor_pwm(0);
+      right_motor_pwm(0);
+      break;
+    }
     case State::TWO_LINES:
     case State::TOO_WIDE:
     case State::ALL_LINE: {
@@ -148,7 +150,9 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
     case State::WIDE_L:
     case State::WIDE_R:
     case State::NORMAL: {
+      err = compute_error();
       float velocity = compute_pid();
+      push_to_vec<float>(errors, errors_size, err);
       left_velocity = base_velocity - velocity;
       right_velocity = base_velocity + velocity;
       left_motor_pwm(left_velocity);
@@ -156,43 +160,49 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
       break;
     }
     case State::NO_LINE: {
-      // Search history for the last known valid line state/error
-      bool found = false;
+      // Search state and error history independently: only line states can
+      // calculate errors, so the two histories are not index-aligned.
+      bool found_state = false;
+      bool found_err = false;
       float search_err = 0;
       State search_state = State::INIT;
       for (int i = states_len - 1; i >= 0; i--) {
-        if (states[i] != State::NO_LINE && states[i] != State::INIT) {
+        if (states[i] == State::NORMAL || states[i] == State::WIDE_L ||
+            states[i] == State::WIDE_R) {
           search_state = states[i];
-          search_err = errors[i];
-          found = true;
+          found_state = true;
           break;
         }
       }
-      if (!found) {
-        // No valid state in history: look for the last non-zero error
-        for (int i = errors_size - 1; i >= 0; i--) {
-          if (errors[i] != 0.0f) {
-            search_err = errors[i];
-            found = true;
-            break;
-          }
-        }
 
-        if (search_err > 0) {
-          left_velocity = base_velocity * 0.5f;
-          right_velocity = base_velocity;
-        } else {
-          left_velocity = base_velocity;
-          right_velocity = base_velocity * 0.5f;
+      for (int i = errors_size - 1; i >= 0; i--) {
+        if (errors[i] != 0.0f) {
+          search_err = errors[i];
+          found_err = true;
+          break;
         }
-      } else if (search_state == State::WIDE_L || search_err < 0) {
+      }
+
+      if (found_state && search_state == State::WIDE_L) {
         // Line was on the left: pivot left to reacquire
         left_velocity = base_velocity * 0.2f;
         right_velocity = base_velocity;
-      } else {
+      } else if (found_state && search_state == State::WIDE_R) {
         // Line was on the right: pivot right to reacquire
         left_velocity = base_velocity;
         right_velocity = base_velocity * 0.2f;
+      } else if (found_state && found_err && search_err < 0) {
+        left_velocity = base_velocity * 0.2f;
+        right_velocity = base_velocity;
+      } else if (found_state && found_err && search_err > 0) {
+        left_velocity = base_velocity;
+        right_velocity = base_velocity * 0.2f;
+      } else if (found_err && search_err > 0) {
+        left_velocity = base_velocity * 0.5f;
+        right_velocity = base_velocity;
+      } else {
+        left_velocity = base_velocity;
+        right_velocity = base_velocity * 0.5f;
       }
 
       left_motor_pwm(left_velocity);
@@ -203,7 +213,8 @@ template <int N, int LINE_MAX_WIDTH> struct FSM {
   }
 
 private:
-  template <typename T> void push_to_vec(T vec[N], int &size, T value) {
+  template <typename T>
+  void push_to_vec(T vec[HISTORY_LEN], int &size, T value) {
     // the vector stores history with a fixed size window
     // when a new value is push an old value will be discarded if the size
     // exceeds maximum HISTORY_LEN
